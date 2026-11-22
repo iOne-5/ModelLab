@@ -1,0 +1,8 @@
+{
+  "model": "Task 1 B: Q ~ n, P, dp + squares and interactions",
+  "case": 1,
+  "cv_rmse": 1.2348,
+  "test_rmse": 1.1144,
+  "test_mae": 0.8266,
+  "test_r2": 0.9915
+}
