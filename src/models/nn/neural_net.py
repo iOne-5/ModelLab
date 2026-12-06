@@ -1,0 +1,151 @@
+from .activations import Sigmoid, ReLU, Linear
+import numpy as np
+
+class Neuron:
+    def __init__(self, nin, activation=ReLU):
+        assert isinstance(nin, int) and nin > 0, f"nin must be a positive int, got {nin}"
+        
+        if activation == ReLU:
+            # He initialization (accounts for ReLU zeroing out half the variance)
+            sigma = np.sqrt(2.0 / nin)
+        else:
+            # Xavier / LeCun initialization (ideal for Sigmoid, Tanh, and Linear)
+            sigma = np.sqrt(1.0 / nin)
+
+        self.w = np.random.normal(loc=0.0, scale=sigma, size=nin)
+        self.b = 0.0
+        self.activation = activation
+
+    def __call__(self, X):
+        # X shape: (batch_size, nin) -> returns shape: (batch_size, )
+        self.X = X
+        self.z = X @ self.w + self.b
+        return self.activation.forward(self.z)
+    
+    def backward(self, dL_dy, lr=0.05, eps=1e-8):
+        # dL_dy shape: (batch_size, )
+        batch_size = self.X.shape[0]
+
+        # Chain rule: gradient of loss w.r.t. pre-activation z
+        dy_dz = self.activation.backward(self.z)
+        delta = np.ravel(dL_dy * dy_dz)
+
+        # Compute gradient w.r.t. input x (needed if chaining multiple layers)
+        dL_dX = delta[:, None] * self.w[None, :]
+
+        # Gradients w.r.t. parameters
+        dw = (delta @ self.X) / batch_size # shape: (nin, )
+        db = float(np.mean(delta)) # scaler
+        
+        # Clip by value  (normalize weights between -1 and 1)
+        n_params = dw.size + 1
+        grad_rms = np.sqrt((np.sum(dw ** 2) + db ** 2) / n_params)
+        dw = dw / (grad_rms + eps)
+        db = db / (grad_rms + eps)
+
+        # Update parameters
+        self.w -= lr * dw
+        self.b -= lr * db
+
+        return dL_dX
+
+
+class Layer:
+    def __init__(self, nin, nout, activation=ReLU):
+        self.neurons = [Neuron(nin, activation=activation) for _ in range(nout)]
+    
+    def __call__(self, x):
+        # Stack neuron outputs column-wise -> shape: (batch_size, nout)
+        outs = [n(x) for n in self.neurons]
+        return np.column_stack(outs)
+    
+    def backward(self, dL_dout, lr=0.05, eps=1e-8):
+        # dL_dout shape: (batch_size, nout)
+        # Each neuron returns dL/dx; sum them because each input connects to all neurons
+        dL_dX_list = [
+            neuron.backward(dL_dout[:, i], lr=lr)
+            for i, neuron in enumerate(self.neurons)
+        ]
+        # Sum across neurons first to preserve relative importance
+        dL_dX = np.sum(dL_dX_list, axis=0)
+
+        # Normalize backpropagated gradient once at the layer level
+        dx_rms = np.sqrt(np.mean(dL_dX ** 2, axis=1, keepdims=True))
+        dL_dX = dL_dX / (dx_rms + eps)
+        return dL_dX
+
+
+class MLP:
+    def __init__(self, nin, nouts, hidden_act=Sigmoid, out_act=Linear):
+        sz = [nin] + nouts
+        # Use ReLU for hidden layers and Linear for output layer 
+        self.layers = [
+            Layer(sz[i], sz[i+1], activation=hidden_act if i < len(nouts)-1 else out_act) 
+            for i in range(len(nouts))
+        ]
+    
+    def _forward(self, X):
+        out = X
+        for layer in self.layers:
+            out = layer(out)
+        return out
+
+    def predict(self, X):
+        X = np.asarray(X, dtype=float)
+        single_sample = (X.ndim==1)
+        if single_sample:
+            X = X.reshape(1, -1)
+        
+        out = self._forward(X)
+
+        if single_sample:
+            return out[0, 0] if out.shape[1] == 1 else out[0]
+        return out[:, 0] if out.shape[1]==1 else out
+    
+    def backward(self, dL_dout, lr=0.05):
+        grad = dL_dout
+        for layer in reversed(self.layers):
+            grad = layer.backward(grad, lr=lr)
+    
+    def fit(self, X_train, y_train, epoch=100, batch_size=1, lr=0.01, lr_decay=0.99, shuffle=True, return_loss=False):
+        X_train = np.asarray(X_train, dtype=float)
+        y_train = np.asarray(y_train, dtype=float)
+        if y_train.ndim==1:
+            y_train = y_train.reshape(-1, 1)
+
+        n_samples = X_train.shape[0]
+        assert 1 <= batch_size <= n_samples, f"batch_size must be between 1 and {n_samples}"
+
+        loss_history = []
+
+        for e in range(epoch):
+            # Shuffle dataset each epoch so SGD doesn't cycle on sample order
+            indices = np.random.permutation(n_samples) if shuffle else np.arange(n_samples)
+            X_shuffled = X_train[indices]
+            y_shuffled = y_train[indices]
+
+            total_loss = 0.0
+            current_lr = lr * (lr_decay ** e) # lr gets smaller as epoch increases 
+
+            # Slice data into mini-batches of size 'batch_size'
+            for start in range(0, n_samples, batch_size):
+                X_batch = X_shuffled[start : start + batch_size]
+                y_batch = y_shuffled[start : start + batch_size]
+
+                # Forward pass ono the batch 
+                y_pred = self._forward(X_batch)
+
+                # Mean Squared Error, MSE loss & derivative
+                diff = y_pred - y_batch
+                total_loss += float(np.sum(np.mean(diff ** 2, axis=1)))
+                # Derivative
+                dL_dy = (2 / y_batch.shape[1]) * diff
+
+                # Backward pass & parameter update
+                self.backward(dL_dy, lr=current_lr)
+
+            # Average MSE across the epoch
+            loss_history.append(total_loss / n_samples)
+        
+        print("Model Trained Successfully!")
+        return loss_history if return_loss else None
