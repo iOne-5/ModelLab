@@ -107,16 +107,23 @@ class MLP:
         for layer in reversed(self.layers):
             grad = layer.backward(grad, lr=lr)
     
-    def fit(self, X_train, y_train, epoch=100, batch_size=1, lr=0.01, lr_decay=0.99, shuffle=True, return_loss=False):
+    def fit(self, X_train, y_train, validation_data=None, epoch=100, batch_size=1, lr=0.01, lr_decay=0.99, shuffle=True, return_loss=False):
         X_train = np.asarray(X_train, dtype=float)
         y_train = np.asarray(y_train, dtype=float)
         if y_train.ndim==1:
             y_train = y_train.reshape(-1, 1)
 
+        if validation_data is not None:
+            X_val, y_val = validation_data
+            X_val = np.asarray(X_val, dtype=float)
+            y_val = np.asarray(y_val, dtype=float)
+            if y_val.ndim==1:
+                y_val = y_val.reshape(-1, 1)
+
         n_samples = X_train.shape[0]
         assert 1 <= batch_size <= n_samples, f"batch_size must be between 1 and {n_samples}"
 
-        loss_history = []
+        history = {"train_loss": [], "val_loss": []}
 
         for e in range(epoch):
             # Shuffle dataset each epoch so SGD doesn't cycle on sample order
@@ -144,8 +151,16 @@ class MLP:
                 # Backward pass & parameter update
                 self.backward(dL_dy, lr=current_lr)
 
-            # Average MSE across the epoch
-            loss_history.append(total_loss / n_samples)
+            # Average training MSE across the epoch
+            history["train_loss"].append(total_loss / n_samples)
+
+            # Compute validation MSE (forward pass only, no weight updates)
+            if validation_data is not None:
+                val_pred = self._forward(X_val)
+                val_mse = float(np.mean((val_pred - y_val) ** 2))
+                history["val_loss"].append(val_mse)
         
         print("Model Trained Successfully!")
-        return loss_history if return_loss else None
+        if not return_loss:
+            return None
+        return history if validation_data is not None else history["train_loss"]
