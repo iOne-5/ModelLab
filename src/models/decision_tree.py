@@ -16,7 +16,9 @@ def best_split(
     n_samples, n_features = X.shape
 
     for feature in range(n_features):
-        thresholds = np.unique(X[:, feature])
+        #thresholds = np.unique(X[:, feature])
+        values = np.unique(X[:, feature])
+        thresholds = (values[:-1] + values[1:]) / 2  # midpoints between neighbouring values
         for thresh in thresholds:
             left_bitmask = X[:, feature] <= thresh
             right_bitmask = ~left_bitmask
