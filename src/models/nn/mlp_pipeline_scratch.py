@@ -1,0 +1,167 @@
+import os
+import itertools
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import KFold
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import mean_squared_error, root_mean_squared_error, r2_score
+
+import sys
+sys.path.append('../..')
+from data import load
+
+# Scratch Implementation of MLP
+from models.nn.nn import MLP
+from models.nn.activations import ReLU, Sigmoid, Tanh, Linear
+
+np.random.seed(42)
+
+# ==========================================
+# DATA LOADING
+# ==========================================
+FEATURE_COLS = ["speed_rpm", "power_w", "delta_p"]
+TARGET_COL = "flow_m3_h"
+EPOCHS = 200
+BATCH_SIZE = 32  # Shared across CV and final refit
+
+def prepare_data(split):
+    df = load(case=1, split=split)
+    df["delta_p"] = df["outlet_pressure_bar"] - df["inlet_pressure_bar"]
+    return (
+        df[FEATURE_COLS].to_numpy(dtype=np.float64),
+        df[TARGET_COL].to_numpy(dtype=np.float64)
+    )
+
+X_train, y_train = prepare_data("train")
+X_test, y_test = prepare_data("test")
+
+# ==========================================
+# CV + HYPERPARAMETER TUNING
+# ==========================================
+ACT_MAP = {"relu": ReLU, "sigmoid": Sigmoid, "tanh": Tanh}
+
+param_grid = {
+    "nouts": [[8, 8, 1], [16, 16, 1], [32, 16, 1], [32, 32, 1]],
+    "hidden_act": ["relu", "sigmoid", "tanh"],
+    "lr": [0.01, 0.05, 0.1], # learning rate initialization
+    "lr_decay": [0.98, 0.99]
+}
+
+cv = KFold(n_splits=5, shuffle=True, random_state=42)
+grid_combos = list(itertools.product(
+    param_grid["nouts"],
+    param_grid["hidden_act"],
+    param_grid["lr"],
+    param_grid["lr_decay"]
+))
+
+results = []
+print(f"Running 5-Fold Cross-Validation across {len(grid_combos)} Scratch MLP configurations...\n")
+
+for nouts, hidden_act_name, lr, lr_decay in grid_combos:
+    fold_val_mses = []
+    fold_train_mses = []
+
+    for fold_idx, (train_idx, val_idx) in enumerate(cv.split(X_train)):
+        # Leak-free scaling inside each fold
+        scaler = StandardScaler()
+        X_tr_fold = scaler.fit_transform(X_train[train_idx])
+        X_va_fold = scaler.transform(X_train[val_idx])
+        y_tr_fold, y_va_fold = y_train[train_idx], y_train[val_idx]
+
+        np.random.seed(42 + fold_idx)
+        model = MLP(
+            nin=3,
+            nouts=nouts,
+            hidden_act=ACT_MAP[hidden_act_name],
+            out_act=Linear
+        )
+        model.fit(
+            X_tr_fold,
+            y_tr_fold,
+            epoch=EPOCHS,
+            batch_size=BATCH_SIZE,
+            lr=lr,
+            lr_decay=lr_decay,
+            shuffle=True,
+            return_loss=False
+        )
+
+        fold_train_mses.append(mean_squared_error(y_tr_fold, model.predict(X_tr_fold)))
+        fold_val_mses.append(mean_squared_error(y_va_fold, model.predict(X_va_fold)))
+
+    results.append({
+        "nouts": nouts,
+        "hidden_act": hidden_act_name,
+        "lr": lr,
+        "lr_decay": lr_decay,
+        "CV_Val_MSE": np.mean(fold_val_mses),
+        "CV_Train_MSE": np.mean(fold_train_mses)
+    })
+
+results_df = pd.DataFrame(results).sort_values("CV_Val_MSE").reset_index(drop=True)
+print("\n=== Top 5 Scratch MLP Configurations (5-Fold CV) ===")
+print(results_df.head(5).to_string(index=False))
+
+# ==========================================
+# FINAL MODEL REFIT (100% OF TRAIN SET)
+# ==========================================
+best_cfg = results_df.loc[0]
+best_params = {
+    "nouts": list(best_cfg["nouts"]),
+    "hidden_act": best_cfg["hidden_act"],
+    "lr": float(best_cfg["lr"]),
+    "lr_decay": float(best_cfg["lr_decay"]),
+}
+print(f"\nBest Scratch MLP Params: {best_params}")
+
+final_scaler = StandardScaler()
+X_train_scaled = final_scaler.fit_transform(X_train)
+
+np.random.seed(42)
+best_scratch_model = MLP(
+    nin=3,
+    nouts=best_params["nouts"],
+    hidden_act=ACT_MAP[best_params["hidden_act"]],
+    out_act=Linear
+)
+scratch_train_history = best_scratch_model.fit(
+    X_train_scaled,
+    y_train,
+    epoch=EPOCHS,
+    batch_size=BATCH_SIZE,
+    lr=best_params["lr"],
+    lr_decay=best_params["lr_decay"],
+    shuffle=True,
+    return_loss=True
+)
+
+# ==========================================
+# SAVE MODEL + PARAMETERS (.JOBLIB)
+# ==========================================
+os.makedirs("artifacts", exist_ok=True)
+artifact_path = "artifacts/case_1_scratch_mlp.joblib"
+
+scratch_artifact = {
+    "model_name": "Scratch MLP",
+    "scaler": final_scaler,
+    "best_params": best_params,
+    "cv_val_mse": float(best_cfg["CV_Val_MSE"]),
+    "train_history": scratch_train_history,
+    "model": best_scratch_model
+}
+joblib.dump(scratch_artifact, artifact_path)
+print(f"Saved Scratch MLP artifact to: {artifact_path}")
+
+# ==========================================
+# EVALUATION ON UNTOUCHED TEST SET
+# ==========================================
+loaded_artifact = joblib.load(artifact_path)
+X_test_scaled = loaded_artifact["scaler"].transform(X_test)
+test_preds = loaded_artifact["model"].predict(X_test_scaled)
+
+print("\n=== Final Untouched Test Set Performance (Scratch MLP) ===")
+print(f"Test MSE:  {mean_squared_error(y_test, test_preds):.4f}")
+print(f"Test RMSE: {root_mean_squared_error(y_test, test_preds):.4f}")
+print(f"Test R2:   {r2_score(y_test, test_preds):.4f}")

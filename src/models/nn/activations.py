@@ -36,9 +36,9 @@ class Sigmoid:
 
 class Tanh:
     @staticmethod
-    def forward(x):
-        pass
+    def forward(z):
+        return np.tanh(z)
 
     @staticmethod
-    def backward(x):
-        pass
+    def backward(z):
+        return 1.0 - np.tanh(z) ** 2

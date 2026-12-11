@@ -15,6 +15,9 @@ class Neuron:
         self.w = np.random.normal(loc=0.0, scale=sigma, size=nin)
         self.b = 0.0
         self.activation = activation
+        self.dw = np.zeros_like(self.w)
+        self.db = 0.0
+
 
     def __call__(self, X):
         # X shape: (batch_size, nin) -> returns shape: (batch_size, )
@@ -22,7 +25,7 @@ class Neuron:
         self.z = X @ self.w + self.b
         return self.activation.forward(self.z)
     
-    def backward(self, dL_dy, lr=0.05, eps=1e-8):
+    def backward(self, dL_dy):
         # dL_dy shape: (batch_size, )
         batch_size = self.X.shape[0]
 
@@ -30,23 +33,12 @@ class Neuron:
         dy_dz = self.activation.backward(self.z)
         delta = np.ravel(dL_dy * dy_dz)
 
+        # Store gradients without updating weights yet
+        self.dw = (delta @ self.X) / batch_size
+        self.db = float(np.mean(delta))
+
         # Compute gradient w.r.t. input x (needed if chaining multiple layers)
         dL_dX = delta[:, None] * self.w[None, :]
-
-        # Gradients w.r.t. parameters
-        dw = (delta @ self.X) / batch_size # shape: (nin, )
-        db = float(np.mean(delta)) # scaler
-        
-        # Clip by value  (normalize weights between -1 and 1)
-        n_params = dw.size + 1
-        grad_rms = np.sqrt((np.sum(dw ** 2) + db ** 2) / n_params)
-        dw = dw / (grad_rms + eps)
-        db = db / (grad_rms + eps)
-
-        # Update parameters
-        self.w -= lr * dw
-        self.b -= lr * db
-
         return dL_dX
 
 
@@ -59,19 +51,15 @@ class Layer:
         outs = [n(x) for n in self.neurons]
         return np.column_stack(outs)
     
-    def backward(self, dL_dout, lr=0.05, eps=1e-8):
+    def backward(self, dL_dout):
         # dL_dout shape: (batch_size, nout)
         # Each neuron returns dL/dx; sum them because each input connects to all neurons
         dL_dX_list = [
-            neuron.backward(dL_dout[:, i], lr=lr)
+            neuron.backward(dL_dout[:, i])
             for i, neuron in enumerate(self.neurons)
         ]
         # Sum across neurons first to preserve relative importance
         dL_dX = np.sum(dL_dX_list, axis=0)
-
-        # Normalize backpropagated gradient once at the layer level
-        dx_rms = np.sqrt(np.mean(dL_dX ** 2, axis=1, keepdims=True))
-        dL_dX = dL_dX / (dx_rms + eps)
         return dL_dX
 
 
@@ -102,10 +90,27 @@ class MLP:
             return out[0, 0] if out.shape[1] == 1 else out[0]
         return out[:, 0] if out.shape[1]==1 else out
     
-    def backward(self, dL_dout, lr=0.05):
+    def backward(self, dL_dout):
         grad = dL_dout
         for layer in reversed(self.layers):
-            grad = layer.backward(grad, lr=lr)
+            grad = layer.backward(grad)
+
+    def step(self, lr=0.01, eps=1e-8):
+        # Gather all neurons across all layers
+        all_neurons = [n for layer in self.layers for n in layer.neurons]
+
+        # Pack all dw and db into one single global gradient vector
+        global_grad = np.concatenate([
+            np.append(n.dw, n.db) for n in all_neurons
+        ])
+
+        # Compute one global RMS across all entire network
+        global_rms = np.sqrt(np.mean(global_grad ** 2))
+
+        # Update all weights and biases simultaneously 
+        for n in all_neurons:
+            n.w -= lr * (n.dw / (global_rms + eps))
+            n.b -= lr * (n.db / (global_rms + eps))
     
     def fit(self, X_train, y_train, validation_data=None, epoch=100, batch_size=1, lr=0.01, lr_decay=0.99, shuffle=True, return_loss=False):
         X_train = np.asarray(X_train, dtype=float)
@@ -148,8 +153,10 @@ class MLP:
                 # Derivative
                 dL_dy = (2 / y_batch.shape[1]) * diff
 
-                # Backward pass & parameter update
-                self.backward(dL_dy, lr=current_lr)
+                # Backward pass; compute all gradients 
+                self.backward(dL_dy)
+                # Parameter update
+                self.step(lr=current_lr)
 
             # Average training MSE across the epoch
             history["train_loss"].append(total_loss / n_samples)
