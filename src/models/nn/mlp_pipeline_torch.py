@@ -1,4 +1,3 @@
-import os
 import itertools
 import joblib
 import numpy as np
@@ -8,7 +7,7 @@ import torch.nn as nn
 from torch.utils.data import TensorDataset, DataLoader
 from sklearn.model_selection import KFold
 from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import mean_squared_error, root_mean_squared_error, r2_score
+from sklearn.metrics import mean_absolute_error, mean_squared_error, root_mean_squared_error, r2_score
 
 import sys
 sys.path.append('../..')
@@ -24,6 +23,7 @@ device = torch.device("cpu")  # CPU is fastest for small tabular MLPs
 # ==========================================
 FEATURE_COLS = ["speed_rpm", "power_w", "delta_p"]
 TARGET_COL = "flow_m3_h"
+MODEL_PATH = "artifacts/case_1_pytorch_mlp.joblib"
 EPOCHS = 200
 BATCH_SIZE = 32  # Shared across CV and final refit
 
@@ -57,7 +57,6 @@ def build_torch_mlp(hidden_layers=(32, 32), activation="relu"):
 
     for out_dim in hidden_layers:
         linear = nn.Linear(in_dim, out_dim)
-        # He init for ReLU; Xavier normal for Sigmoid and Tanh
         if activation == "relu":
             nn.init.kaiming_normal_(linear.weight, nonlinearity="relu")
         else:
@@ -68,7 +67,6 @@ def build_torch_mlp(hidden_layers=(32, 32), activation="relu"):
         layers.append(act_cls())
         in_dim = out_dim
 
-    # Final linear output neuron
     out_layer = nn.Linear(in_dim, 1)
     nn.init.xavier_normal_(out_layer.weight)
     nn.init.zeros_(out_layer.bias)
@@ -123,11 +121,14 @@ results = []
 print(f"Running 5-Fold Cross-Validation across {len(grid_combos)} PyTorch configurations...\n")
 
 for hidden_layers, activation, lr in grid_combos:
-    fold_val_mses = []
-    fold_train_mses = []
+    fold_metrics = {
+        "train_mse": [], "val_mse": [],
+        "train_rmse": [], "val_rmse": [],
+        "train_mae": [], "val_mae": [],
+        "train_r2": [], "val_r2": [],
+    }
 
     for fold_idx, (train_idx, val_idx) in enumerate(cv.split(X_train)):
-        # Leak-free scaling inside each fold
         scaler = StandardScaler()
         X_tr_fold = scaler.fit_transform(X_train[train_idx])
         X_va_fold = scaler.transform(X_train[val_idx])
@@ -137,32 +138,52 @@ for hidden_layers, activation, lr in grid_combos:
         model = build_torch_mlp(hidden_layers=hidden_layers, activation=activation)
         train_torch_model(model, X_tr_fold, y_tr_fold, epochs=EPOCHS, batch_size=BATCH_SIZE, lr=lr)
 
-        fold_train_mses.append(mean_squared_error(y_tr_fold, predict_torch(model, X_tr_fold)))
-        fold_val_mses.append(mean_squared_error(y_va_fold, predict_torch(model, X_va_fold)))
+        tr_preds = predict_torch(model, X_tr_fold)
+        va_preds = predict_torch(model, X_va_fold)
+
+        fold_metrics["train_mse"].append(mean_squared_error(y_tr_fold, tr_preds))
+        fold_metrics["val_mse"].append(mean_squared_error(y_va_fold, va_preds))
+        fold_metrics["train_rmse"].append(root_mean_squared_error(y_tr_fold, tr_preds))
+        fold_metrics["val_rmse"].append(root_mean_squared_error(y_va_fold, va_preds))
+        fold_metrics["train_mae"].append(mean_absolute_error(y_tr_fold, tr_preds))
+        fold_metrics["val_mae"].append(mean_absolute_error(y_va_fold, va_preds))
+        fold_metrics["train_r2"].append(r2_score(y_tr_fold, tr_preds))
+        fold_metrics["val_r2"].append(r2_score(y_va_fold, va_preds))
 
     results.append({
         "hidden_layers": hidden_layers,
         "activation": activation,
         "lr": lr,
-        "CV_Val_MSE": np.mean(fold_val_mses),
-        "CV_Train_MSE": np.mean(fold_train_mses)
+        "CV_Train_MSE": np.mean(fold_metrics["train_mse"]),
+        "CV_Val_MSE": np.mean(fold_metrics["val_mse"]),
+        "CV_Train_RMSE": np.mean(fold_metrics["train_rmse"]),
+        "CV_Val_RMSE": np.mean(fold_metrics["val_rmse"]),
+        "CV_Train_MAE": np.mean(fold_metrics["train_mae"]),
+        "CV_Val_MAE": np.mean(fold_metrics["val_mae"]),
+        "CV_Train_R2": np.mean(fold_metrics["train_r2"]),
+        "CV_Val_R2": np.mean(fold_metrics["val_r2"]),
     })
 
 results_df = pd.DataFrame(results).sort_values("CV_Val_MSE").reset_index(drop=True)
 print("=== Top 5 PyTorch MLP Configurations (5-Fold CV) ===")
-print(results_df.head(5).to_string(index=False))
+print(results_df[["hidden_layers", "activation", "lr", "CV_Train_MSE", "CV_Val_MSE", "CV_Val_RMSE", "CV_Val_R2"]].head(5).to_string(index=False))
 
-# ==========================================
-# REFIT WINNING CONFIG
-# ==========================================
 best_cfg = results_df.loc[0]
 best_params = {
     "hidden_layers": tuple(best_cfg["hidden_layers"]),
     "activation": best_cfg["activation"],
     "lr": float(best_cfg["lr"]),
 }
-print(f"\nBest PyTorch Params: {best_params}")
 
+print("\nBest Params:", best_params)
+print(f"Train MSE:  {best_cfg['CV_Train_MSE']:.4f} | Val MSE:  {best_cfg['CV_Val_MSE']:.4f}")
+print(f"Train RMSE: {best_cfg['CV_Train_RMSE']:.4f} | Val RMSE: {best_cfg['CV_Val_RMSE']:.4f}")
+print(f"Train MAE:  {best_cfg['CV_Train_MAE']:.4f} | Val MAE:  {best_cfg['CV_Val_MAE']:.4f}")
+print(f"Train R2:   {best_cfg['CV_Train_R2']:.4f} | Val R2:   {best_cfg['CV_Val_R2']:.4f}")
+
+# ==========================================
+# REFIT WINNING CONFIG
+# ==========================================
 final_scaler = StandardScaler()
 X_train_scaled = final_scaler.fit_transform(X_train)
 
@@ -181,36 +202,39 @@ pt_train_history = train_torch_model(
 )
 
 # ==========================================
-# SAVE MODEL + PARAMETERS (.JOBLIB)
-# ==========================================
-os.makedirs("artifacts", exist_ok=True)
-artifact_path = "artifacts/case_1_pytorch_mlp.joblib"
-
-pt_artifact = {
-    "model_name": "PyTorch MLP",
-    "scaler": final_scaler,
-    "best_params": best_params,
-    "cv_val_mse": float(best_cfg["CV_Val_MSE"]),
-    "train_history": pt_train_history,
-    "state_dict": best_pt_model.state_dict()
-}
-joblib.dump(pt_artifact, artifact_path)
-print(f"Saved PyTorch MLP artifact to: {artifact_path}")
-
-# ==========================================
 # FINAL UNTOUCHED TEST SET EVALUATION
 # ==========================================
-loaded = joblib.load(artifact_path)
-eval_model = build_torch_mlp(
-    hidden_layers=loaded["best_params"]["hidden_layers"],
-    activation=loaded["best_params"]["activation"]
-)
-eval_model.load_state_dict(loaded["state_dict"])
+X_test_scaled = final_scaler.transform(X_test)
+test_preds = predict_torch(best_pt_model, X_test_scaled)
 
-X_test_scaled = loaded["scaler"].transform(X_test)
-test_preds = predict_torch(eval_model, X_test_scaled)
+test_metrics = {
+    "test_mse": float(mean_squared_error(y_test, test_preds)),
+    "test_rmse": float(root_mean_squared_error(y_test, test_preds)),
+    "test_mae": float(mean_absolute_error(y_test, test_preds)),
+    "test_r2": float(r2_score(y_test, test_preds)),
+}
 
-print("\n=== Final Untouched Test Set Performance (PyTorch) ===")
-print(f"Test MSE:  {mean_squared_error(y_test, test_preds):.4f}")
-print(f"Test RMSE: {root_mean_squared_error(y_test, test_preds):.4f}")
-print(f"Test R2:   {r2_score(y_test, test_preds):.4f}")
+print("\n=== Final Untouched Test Set Performance (PyTorch MLP) ===")
+print(f"Test MSE:  {test_metrics['test_mse']:.4f}")
+print(f"Test RMSE: {test_metrics['test_rmse']:.4f}")
+print(f"Test MAE:  {test_metrics['test_mae']:.4f}")
+print(f"Test R2:   {test_metrics['test_r2']:.4f}")
+
+# ==========================================
+# SAVE COMPRESSED ARTIFACT (CONSISTENT FORMAT)
+# ==========================================
+cpu_state_dict = {k: v.cpu() for k, v in best_pt_model.state_dict().items()}
+
+artifact = {
+    "state_dict": cpu_state_dict,
+    "scaler": final_scaler,
+    "best_params": best_params,
+    "cv_results": results_df,
+    "test_metrics": test_metrics,
+    "feature_cols": FEATURE_COLS,
+    "target_col": TARGET_COL,
+    "train_history": pt_train_history,
+}
+
+joblib.dump(artifact, MODEL_PATH, compress=3)
+print(f"\nSaved compressed PyTorch MLP model & CV results to '{MODEL_PATH}'")

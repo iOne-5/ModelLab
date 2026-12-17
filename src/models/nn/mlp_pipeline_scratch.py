@@ -1,11 +1,10 @@
-import os
 import itertools
 import joblib
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import KFold
 from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import mean_squared_error, root_mean_squared_error, r2_score
+from sklearn.metrics import mean_absolute_error, mean_squared_error, root_mean_squared_error, r2_score
 
 import sys
 sys.path.append('../..')
@@ -22,6 +21,7 @@ np.random.seed(42)
 # ==========================================
 FEATURE_COLS = ["speed_rpm", "power_w", "delta_p"]
 TARGET_COL = "flow_m3_h"
+MODEL_PATH = "artifacts/case_1_scratch_mlp.joblib"
 EPOCHS = 200
 BATCH_SIZE = 32  # Shared across CV and final refit
 
@@ -44,7 +44,7 @@ ACT_MAP = {"relu": ReLU, "sigmoid": Sigmoid, "tanh": Tanh}
 param_grid = {
     "nouts": [[8, 8, 1], [16, 16, 1], [32, 16, 1], [32, 32, 1]],
     "hidden_act": ["relu", "sigmoid", "tanh"],
-    "lr": [0.01, 0.05, 0.1], # learning rate initialization
+    "lr": [0.01, 0.05, 0.1],  # learning rate initialization
     "lr_decay": [0.98, 0.99]
 }
 
@@ -138,30 +138,37 @@ scratch_train_history = best_scratch_model.fit(
 )
 
 # ==========================================
-# SAVE MODEL + PARAMETERS (.JOBLIB)
-# ==========================================
-os.makedirs("artifacts", exist_ok=True)
-artifact_path = "artifacts/case_1_scratch_mlp.joblib"
-
-scratch_artifact = {
-    "model_name": "Scratch MLP",
-    "scaler": final_scaler,
-    "best_params": best_params,
-    "cv_val_mse": float(best_cfg["CV_Val_MSE"]),
-    "train_history": scratch_train_history,
-    "model": best_scratch_model
-}
-joblib.dump(scratch_artifact, artifact_path)
-print(f"Saved Scratch MLP artifact to: {artifact_path}")
-
-# ==========================================
 # EVALUATION ON UNTOUCHED TEST SET
 # ==========================================
-loaded_artifact = joblib.load(artifact_path)
-X_test_scaled = loaded_artifact["scaler"].transform(X_test)
-test_preds = loaded_artifact["model"].predict(X_test_scaled)
+X_test_scaled = final_scaler.transform(X_test)
+test_preds = best_scratch_model.predict(X_test_scaled)
+
+test_metrics = {
+    "test_mse": float(mean_squared_error(y_test, test_preds)),
+    "test_rmse": float(root_mean_squared_error(y_test, test_preds)),
+    "test_mae": float(mean_absolute_error(y_test, test_preds)),
+    "test_r2": float(r2_score(y_test, test_preds)),
+}
 
 print("\n=== Final Untouched Test Set Performance (Scratch MLP) ===")
-print(f"Test MSE:  {mean_squared_error(y_test, test_preds):.4f}")
-print(f"Test RMSE: {root_mean_squared_error(y_test, test_preds):.4f}")
-print(f"Test R2:   {r2_score(y_test, test_preds):.4f}")
+print(f"Test MSE:  {test_metrics['test_mse']:.4f}")
+print(f"Test RMSE: {test_metrics['test_rmse']:.4f}")
+print(f"Test MAE:  {test_metrics['test_mae']:.4f}")
+print(f"Test R2:   {test_metrics['test_r2']:.4f}")
+
+# ==========================================
+# SAVE COMPRESSED ARTIFACT (CONSISTENT FORMAT)
+# ==========================================
+artifact = {
+    "model": best_scratch_model,
+    "scaler": final_scaler,
+    "best_params": best_params,
+    "cv_results": results_df,
+    "test_metrics": test_metrics,
+    "feature_cols": FEATURE_COLS,
+    "target_col": TARGET_COL,
+    "train_history": scratch_train_history,
+}
+
+joblib.dump(artifact, MODEL_PATH, compress=3)
+print(f"\nSaved compressed Scratch MLP model & CV results to '{MODEL_PATH}'")
